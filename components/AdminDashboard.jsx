@@ -43,6 +43,10 @@ const EMPTY_FORM = {
   isPublished: true,
 };
 
+const MAX_PREVIEW_BYTES = 15 * 1024 * 1024; // 15 MB
+const MAX_FULL_BYTES = 50 * 1024 * 1024; // 50 MB
+const MAX_COVER_BYTES = 5 * 1024 * 1024; // 5 MB
+
 function formatDateTime(dateInput) {
   if (!dateInput) return "—";
   return new Date(dateInput).toLocaleString("en-IN", {
@@ -58,6 +62,24 @@ function formatFileSize(bytes) {
   if (!bytes) return "";
   const mb = bytes / (1024 * 1024);
   return `${mb.toFixed(2)} MB`;
+}
+
+async function uploadFileToPresignedUrl(file, presigned) {
+  const uploadRes = await fetch(presigned.uploadUrl, {
+    method: "PUT",
+    headers: {
+      "Content-Type": presigned.contentType,
+    },
+    body: file,
+  });
+
+  if (!uploadRes.ok) {
+    throw new Error(
+      `Direct upload to Backblaze B2 failed (HTTP ${uploadRes.status}). Check bucket CORS settings.`
+    );
+  }
+
+  return presigned.key;
 }
 
 export default function AdminDashboard({
@@ -88,7 +110,9 @@ export default function AdminDashboard({
   const [previewPdfFile, setPreviewPdfFile] = useState(null);
   const [fullPdfFile, setFullPdfFile] = useState(null);
   const [coverImageFile, setCoverImageFile] = useState(null);
+  const [fileInputKey, setFileInputKey] = useState(0);
   const [uploading, setUploading] = useState(false);
+  const [uploadStatus, setUploadStatus] = useState("");
   const [uploadError, setUploadError] = useState("");
   const [uploadSuccess, setUploadSuccess] = useState("");
 
@@ -173,32 +197,87 @@ export default function AdminDashboard({
       return;
     }
 
+    if (previewPdfFile.size > MAX_PREVIEW_BYTES) {
+      setUploadError("Preview PDF exceeds the 15 MB limit.");
+      return;
+    }
+
+    if (fullPdfFile.size > MAX_FULL_BYTES) {
+      setUploadError("Full Note PDF exceeds the 50 MB limit.");
+      return;
+    }
+
+    if (coverImageFile && coverImageFile.size > MAX_COVER_BYTES) {
+      setUploadError("Cover image exceeds the 5 MB limit.");
+      return;
+    }
+
     setUploading(true);
     try {
-      const payload = new FormData();
-      payload.append("title", form.title.trim());
-      if (form.slug.trim()) payload.append("slug", form.slug.trim());
-      payload.append("description", form.description.trim());
-      payload.append("seoKeywords", form.seoKeywords.trim());
-      payload.append("targetAudience", form.targetAudience);
-      payload.append("category", form.category.trim());
-      payload.append("semesterOrClass", form.semesterOrClass.trim());
-      payload.append("subject", form.subject.trim());
-      payload.append("price", String(form.price));
-      if (form.originalPrice !== "") {
-        payload.append("originalPrice", String(form.originalPrice));
-      }
-      payload.append("pagesCount", String(form.pagesCount));
-      payload.append("isPublished", String(form.isPublished));
-      payload.append("previewPdf", previewPdfFile);
-      payload.append("fullPdf", fullPdfFile);
-      if (coverImageFile) {
-        payload.append("coverImage", coverImageFile);
+      // 1. Request short-lived presigned upload URLs from Vercel
+      setUploadStatus("Preparing secure upload...");
+      const presignRes = await fetch("/api/admin/presign", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          previewPdf: {
+            size: previewPdfFile.size,
+            type: previewPdfFile.type || "application/pdf",
+          },
+          fullPdf: {
+            size: fullPdfFile.size,
+            type: fullPdfFile.type || "application/pdf",
+          },
+          coverImage: coverImageFile
+            ? {
+                size: coverImageFile.size,
+                type: coverImageFile.type,
+              }
+            : null,
+        }),
+      });
+
+      const presignData = await presignRes.json();
+      if (!presignRes.ok) {
+        setUploadError(presignData?.error || "Failed to initialize upload.");
+        return;
       }
 
+      const { uploads } = presignData;
+
+      // 2. Upload files directly from browser to Backblaze B2
+      setUploadStatus("Uploading PDFs to Backblaze B2...");
+      const [previewPdfKey, fullPdfKey, coverImageKey] = await Promise.all([
+        uploadFileToPresignedUrl(previewPdfFile, uploads.previewPdf),
+        uploadFileToPresignedUrl(fullPdfFile, uploads.fullPdf),
+        coverImageFile && uploads.coverImage
+          ? uploadFileToPresignedUrl(coverImageFile, uploads.coverImage)
+          : Promise.resolve(""),
+      ]);
+
+      // 3. Save lightweight note metadata in MongoDB
+      setUploadStatus("Saving study note...");
       const res = await fetch("/api/admin/notes", {
         method: "POST",
-        body: payload,
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          title: form.title.trim(),
+          slug: form.slug.trim() || undefined,
+          description: form.description.trim(),
+          seoKeywords: form.seoKeywords.trim(),
+          targetAudience: form.targetAudience,
+          category: form.category.trim(),
+          semesterOrClass: form.semesterOrClass.trim(),
+          subject: form.subject.trim(),
+          price: Number(form.price),
+          originalPrice:
+            form.originalPrice !== "" ? Number(form.originalPrice) : undefined,
+          pagesCount: Number(form.pagesCount),
+          isPublished: Boolean(form.isPublished),
+          previewPdfKey,
+          fullPdfKey,
+          coverImageKey,
+        }),
       });
 
       const data = await res.json();
@@ -207,23 +286,26 @@ export default function AdminDashboard({
           ? Object.values(data.details).flat()[0]
           : null;
         setUploadError(
-          firstFieldError || data?.error || "Failed to upload note."
+          firstFieldError || data?.error || "Failed to save study note."
         );
-        setUploading(false);
         return;
       }
 
-      setUploadSuccess(`"${data.note.title}" uploaded securely to R2.`);
+      setUploadSuccess(`"${data.note.title}" uploaded securely to Backblaze B2.`);
       setForm(EMPTY_FORM);
       setPreviewPdfFile(null);
       setFullPdfFile(null);
       setCoverImageFile(null);
+      setFileInputKey((prev) => prev + 1);
       await refreshAllData();
       setActiveTab("notes");
-    } catch {
-      setUploadError("Network error while uploading files. Please try again.");
+    } catch (err) {
+      setUploadError(
+        err?.message || "Network error while uploading files. Please try again."
+      );
     } finally {
       setUploading(false);
+      setUploadStatus("");
     }
   }
 
@@ -316,7 +398,7 @@ export default function AdminDashboard({
 
   async function handleDeleteNote(note) {
     const confirmed = window.confirm(
-      `Delete "${note.title}" permanently? This will also delete its PDFs and cover from Cloudflare R2.`
+      `Delete "${note.title}" permanently? This will also delete its PDFs and cover from storage.`
     );
     if (!confirmed) return;
 
@@ -757,7 +839,7 @@ export default function AdminDashboard({
                         type="button"
                         disabled={isBusy}
                         onClick={() => handleDeleteNote(note)}
-                        title="Delete note and R2 files"
+                        title="Delete note and storage files"
                         className="rounded-xl border border-rose-500/30 bg-rose-500/10 p-2 text-rose-300 transition hover:bg-rose-500/20 disabled:opacity-50"
                       >
                         <Trash2 className="h-4 w-4" />
@@ -984,11 +1066,11 @@ export default function AdminDashboard({
             </label>
           </div>
 
-          {/* Right Private R2 File Pickers */}
+          {/* Right Private Storage File Pickers */}
           <div className="space-y-4 lg:col-span-5">
             <div className="space-y-4 rounded-2xl border border-white/10 bg-slate-900/70 p-6">
               <h2 className="text-base font-bold text-white">
-                Private Cloudflare R2 Files
+                Private Backblaze B2 Files
               </h2>
 
               {/* Sample Preview PDF */}
@@ -1001,6 +1083,7 @@ export default function AdminDashboard({
                   Rendered on protected canvas for free visitors. Max 15 MB.
                 </p>
                 <input
+                  key={`preview-${fileInputKey}`}
                   type="file"
                   accept="application/pdf"
                   required
@@ -1028,6 +1111,7 @@ export default function AdminDashboard({
                   Max 50 MB.
                 </p>
                 <input
+                  key={`full-${fileInputKey}`}
                   type="file"
                   accept="application/pdf"
                   required
@@ -1053,6 +1137,7 @@ export default function AdminDashboard({
                   sleek dark cover if skipped.
                 </p>
                 <input
+                  key={`cover-${fileInputKey}`}
                   type="file"
                   accept="image/*"
                   onChange={(e) =>
@@ -1083,7 +1168,7 @@ export default function AdminDashboard({
                 {uploading ? (
                   <>
                     <Loader2 className="h-4 w-4 animate-spin" />
-                    Uploading to R2 & Saving...
+                    {uploadStatus || "Uploading & Saving..."}
                   </>
                 ) : (
                   <>
