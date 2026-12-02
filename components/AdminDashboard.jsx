@@ -64,18 +64,30 @@ function formatFileSize(bytes) {
   return `${mb.toFixed(2)} MB`;
 }
 
-async function uploadFileToPresignedUrl(file, presigned) {
-  const uploadRes = await fetch(presigned.uploadUrl, {
-    method: "PUT",
-    headers: {
-      "Content-Type": presigned.contentType,
-    },
-    body: file,
-  });
+async function uploadFileToPresignedUrl(file, presigned, label) {
+  let uploadRes;
+  try {
+    uploadRes = await fetch(presigned.uploadUrl, {
+      method: "PUT",
+      headers: {
+        "Content-Type": presigned.contentType,
+      },
+      body: file,
+    });
+  } catch (networkErr) {
+    let targetHost = "Backblaze B2";
+    try {
+      targetHost = new URL(presigned.uploadUrl).host;
+    } catch {}
+    throw new Error(
+      `${label} could not reach ${targetHost} (${networkErr?.message || "Failed to fetch"}). Check S3_ENDPOINT in Vercel and bucket CORS.`
+    );
+  }
 
   if (!uploadRes.ok) {
+    const errText = await uploadRes.text().catch(() => "");
     throw new Error(
-      `Direct upload to Backblaze B2 failed (HTTP ${uploadRes.status}). Check bucket CORS settings.`
+      `${label} rejected by storage (HTTP ${uploadRes.status}): ${errText.slice(0, 160)}`
     );
   }
 
@@ -245,15 +257,32 @@ export default function AdminDashboard({
 
       const { uploads } = presignData;
 
-      // 2. Upload files directly from browser to Backblaze B2
-      setUploadStatus("Uploading PDFs to Backblaze B2...");
-      const [previewPdfKey, fullPdfKey, coverImageKey] = await Promise.all([
-        uploadFileToPresignedUrl(previewPdfFile, uploads.previewPdf),
-        uploadFileToPresignedUrl(fullPdfFile, uploads.fullPdf),
-        coverImageFile && uploads.coverImage
-          ? uploadFileToPresignedUrl(coverImageFile, uploads.coverImage)
-          : Promise.resolve(""),
-      ]);
+      // 2. Upload files sequentially from browser to Backblaze B2
+      setUploadStatus("Uploading sample preview PDF...");
+      const previewPdfKey = await uploadFileToPresignedUrl(
+        previewPdfFile,
+        uploads.previewPdf,
+        "Sample Preview PDF"
+      );
+
+      setUploadStatus(
+        `Uploading full PDF (${formatFileSize(fullPdfFile.size)})...`
+      );
+      const fullPdfKey = await uploadFileToPresignedUrl(
+        fullPdfFile,
+        uploads.fullPdf,
+        "Full Note PDF"
+      );
+
+      let coverImageKey = "";
+      if (coverImageFile && uploads.coverImage) {
+        setUploadStatus("Uploading cover image...");
+        coverImageKey = await uploadFileToPresignedUrl(
+          coverImageFile,
+          uploads.coverImage,
+          "Cover Image"
+        );
+      }
 
       // 3. Save lightweight note metadata in MongoDB
       setUploadStatus("Saving study note...");
